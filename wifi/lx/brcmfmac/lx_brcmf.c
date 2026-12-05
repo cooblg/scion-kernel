@@ -41,6 +41,7 @@
 
 #include "core.h"
 #include "debug.h"
+#include "fwil.h"
 
 #include <lx_os.h>
 #include "lx.h"
@@ -195,6 +196,23 @@ int
 lx_transmit(const unsigned char *frame, unsigned long length)
 {
 	return (lx_cfg_transmit(frame, length));
+}
+
+/*
+ * The radio's sleep, for lx_cfg.c's dark check (Jesvi-iOS's redwood_bcm4375.c, wifi_scroff): deep is PM_MAX (1) and
+ * every 3rd DTIM beacon (bcn_li_dtim 3), what Samsung's DHD does in suspend; otherwise PM_FAST (2, what cfg80211's
+ * set_power_mgmt asked at the join; its pm2_sleep_ret stays) and the firmware's own beacon choice (bcn_li_dtim 0).
+ * 0, or the first of the firmware's refusals.
+ */
+int
+lx_brcmf_radio_sleep(struct net_device *ndev, bool deep)
+{
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	int pm, dtim;
+
+	pm = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, deep ? 1 : 2);
+	dtim = brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", deep ? 3 : 0);
+	return (pm != 0 ? pm : dtim);
 }
 
 /* brcmfmac_tcm_idx=1: the rings' indices stay in the chip's RAM, not written into ours by its DMA (lx-state.patch) */

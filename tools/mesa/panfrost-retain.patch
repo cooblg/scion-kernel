@@ -1,0 +1,99 @@
+panfrost: the BO cache keeps idle BOs 30 s within a 64 MB budget instead of 2 s, and counts what it does
+
+From Jesvi-iOS (github.com/jesvi-eulah/Jesvi-iOS, tools/mesa/panfrost-retain.patch, its tools under the MIT
+licence; Mesa's own licence applies to the patched file), names changed to hakios_. Jesvi measured that
+CoreAnimation makes its offscreen targets in bursts 5-25 s apart and keeps them 1-4 s, so upstream's 2 s
+let every burst find the cache empty and pay an allocation and a kernel mapping per texture. On the Note9
+the window server (backboardd) draws through OSMesa on Panfrost, the same cache. Applies to Mesa 25.0.7
+with the other tools/mesa/*.patch, in their order.
+
+--- a/src/gallium/drivers/panfrost/pan_bo.c	2026-12-06 00:44:25
++++ b/src/gallium/drivers/panfrost/pan_bo.c	2026-12-06 00:44:25
+@@ -43,6 +43,24 @@
+ #include "util/u_inlines.h"
+ #include "util/u_math.h"
+ 
++/*
++ * (Jesvi-iOS's, for the Exynos 990's Metal; Scion round 38 for the Note9's OSMesa window server) what the cache
++ * keeps, and what it did. CoreAnimation makes its
++ * offscreen targets in bursts 5-25 s apart and keeps them 1-4 s (PLANS/10-mali2metal.md, run 19), so with
++ * upstream's "drop what has been idle 2 s" every burst found the cache empty and paid an allocation and a
++ * mapping in the kernel per texture. Here an idle BO is kept up to HAKIOS_BO_IDLE_S seconds, and the cache
++ * holds at most HAKIOS_BO_BUDGET bytes, oldest let go first. The counters are for a debugger or a later
++ * report (nothing reads them yet).
++ */
++#define HAKIOS_BO_IDLE_S 30
++#define HAKIOS_BO_BUDGET (64ull << 20)
++
++struct hakios_bo_cache_stats {
++   uint64_t hits, misses, evicted, evicted_bytes;
++   uint64_t cached_bytes, cached_bos;
++};
++struct hakios_bo_cache_stats hakios_bo_cache_stats;
++
+ /* This file implements a userspace BO cache. Allocating and freeing
+  * GPU-visible buffers is very expensive, and even the extra kernel roundtrips
+  * adds more work than we would like at this point. So caching BOs in userspace
+@@ -284,6 +302,11 @@
+       bo->label = label;
+       break;
+    }
++   if (bo) {
++      hakios_bo_cache_stats.hits++;
++      hakios_bo_cache_stats.cached_bytes -= panfrost_bo_size(bo);
++      hakios_bo_cache_stats.cached_bos--;
++   }
+    pthread_mutex_unlock(&dev->bo_cache.lock);
+ 
+    return bo;
+@@ -305,11 +328,17 @@
+        * seconds old, but we don't really care, as long as unused BOs
+        * are dropped at some point.
+        */
+-      if (time.tv_sec - entry->last_used <= 2)
++      /* (kept for HAKIOS_BO_IDLE_S, and only while the cache is within its budget) */
++      if (time.tv_sec - entry->last_used <= HAKIOS_BO_IDLE_S &&
++          hakios_bo_cache_stats.cached_bytes <= HAKIOS_BO_BUDGET)
+          break;
+ 
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      hakios_bo_cache_stats.evicted++;
++      hakios_bo_cache_stats.evicted_bytes += panfrost_bo_size(entry);
++      hakios_bo_cache_stats.cached_bytes -= panfrost_bo_size(entry);
++      hakios_bo_cache_stats.cached_bos--;
+       panfrost_bo_free(entry);
+    }
+ }
+@@ -343,6 +372,8 @@
+ 
+    /* Add us to the bucket */
+    list_addtail(&bo->bucket_link, bucket);
++   hakios_bo_cache_stats.cached_bytes += panfrost_bo_size(bo);
++   hakios_bo_cache_stats.cached_bos++;
+ 
+    /* Add us to the LRU list and update the last_used field. */
+    list_addtail(&bo->lru_link, &dev->bo_cache.lru);
+@@ -378,6 +409,10 @@
+       list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+          list_del(&entry->bucket_link);
+          list_del(&entry->lru_link);
++         hakios_bo_cache_stats.evicted++;
++         hakios_bo_cache_stats.evicted_bytes += panfrost_bo_size(entry);
++         hakios_bo_cache_stats.cached_bytes -= panfrost_bo_size(entry);
++         hakios_bo_cache_stats.cached_bos--;
+          panfrost_bo_free(entry);
+       }
+    }
+@@ -450,8 +485,10 @@
+     * to make space for the new allocation.
+     */
+    bo = panfrost_bo_cache_fetch(dev, size, flags, label, true);
+-   if (!bo)
++   if (!bo) {
++      p_atomic_inc(&hakios_bo_cache_stats.misses);
+       bo = panfrost_bo_alloc(dev, size, flags, label);
++   }
+    if (!bo)
+       bo = panfrost_bo_cache_fetch(dev, size, flags, label, false);
+    if (!bo) {

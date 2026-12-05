@@ -9,5 +9,7 @@ void	lx_brcmf_attached(struct device *dev);	/* lx_brcmf.c: brcmf_attach() came t
 void	lx_cfg_begin(void);			/* lx_cfg.c: the station, brcmfmac=7 */
 int	lx_cfg_transmit(const unsigned char *frame, unsigned long length);	/* lx_cfg.c: a frame to the network joined */
 void	lx_cfg_stop(void);			/* lx_cfg.c: the station taken back, the network left, the interface down */
+struct net_device;
+int	lx_brcmf_radio_sleep(struct net_device *ndev, bool deep);	/* lx_brcmf.c: PM_MAX + every 3rd DTIM, or PM_FAST */
 
 #endif

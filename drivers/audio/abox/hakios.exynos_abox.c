@@ -1122,6 +1122,19 @@ abox_sink(const int16_t *frames, uint32_t count)
 	return taken;
 }
 
+/*
+ * Whether iOS sent sound (above SILENCE) in the last `seconds`: Wi-Fi's deeper sleep in the dark (hakios.lx.c,
+ * lx_os_dark_radio) waits while music or a call plays, as Jesvi-iOS's screen-off cores do (redwood_audio.c).
+ */
+bool hakios_abox_sounded_within(unsigned seconds);
+bool
+hakios_abox_sounded_within(unsigned seconds)
+{
+	uint64_t sounded = last_sound_us, now = now_us();
+
+	return sounded != 0 && (sounded > now || now - sounded < (uint64_t)seconds * 1000000ull);
+}
+
 /* a 1 kHz sine at -20 dBFS, 48 samples a cycle: a quarter of it */
 static const int16_t quarter[13] = { 0, 428, 848, 1254, 1638, 1995, 2317, 2600, 2838, 3028, 3165, 3249, 3277 };
 static uint32_t tone_phase;

@@ -226,7 +226,7 @@ unsigned lx_os_dark(void);
  */
 #define POLL_IDLE_LOOKS		8
 #define POLL_LIT_MS		8
-#define POLL_DARK_MS		32
+#define POLL_DARK_MS		100	/* (round 38: was 32; Jesvi-iOS's net_scroff_poll looks every 100 ms when quiet) */
 
 static void
 poller(void *argument)

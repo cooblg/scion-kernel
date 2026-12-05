@@ -91,8 +91,20 @@ static struct hakios_hsi2c bus = {
 
 #define POLL_MS                 4       /* the IRQ pin is polled this often */
 #define DARK_POLL_MS            32      /* ... and this often with the screen dark and no finger down */
+/*
+ * The IRQ pin as an interrupt (round 38, from Jesvi-iOS's redwood_sec_ts.c touch_irq; touch_irq=1, the Note9's default):
+ * gpa1-0 is a wake-up EINT of the ALIVE block, its own GIC SPI 44 (INTID 76; Linux's exynos9810-pinctrl.dtsi gpa1, the
+ * wake-up EINT registers at 0x700/0x900/0xA00 + the bank's 0x04: exynos7_wkup_irq_chip). Its falling edge wakes the
+ * thread at once; the ticks stay as the fallback, at POLL_MS with a finger down and IRQ_IDLE_MS without (lit) -- 250 looks
+ * a second become ~20 when nobody touches. A storm (over IRQ_STORM in a second) masks it and goes back to polling.
+ */
+#define EINT_CON_GPA1           0x704   /* [3:0] pin 0: 2 the falling edge */
+#define EINT_MASK_GPA1          0x904   /* bit 0: 1 masked */
+#define EINT_PEND_GPA1          0xa04   /* bit 0: pending, written 1 to clear */
+#define TOUCH_INTID             (32 + 44)
+#define IRQ_IDLE_MS             50
+#define IRQ_STORM               2000
 extern bool hakios_dark_saving(void);   /* hakios.s6e3ha8.c: dark, the savings on (stubs.c: never) */
-#define MINUTE_TICKS            (60 * 1000 / POLL_MS)
 
 static vm_offset_t alive;
 static uint32_t res_x = 4096, res_y = 4096;
@@ -126,6 +138,12 @@ static inline uint32_t
 rd(vm_offset_t base, uint32_t off)
 {
 	return *(volatile uint32_t *)(base + off);
+}
+
+static inline void
+wr(vm_offset_t base, uint32_t off, uint32_t value)
+{
+	*(volatile uint32_t *)(base + off) = value;
 }
 
 /* write a command byte and its data to the chip */
@@ -338,6 +356,99 @@ static bool
 irq_low(void)
 {
 	return ((rd(alive, GPA1 + 4) >> IRQ_PIN) & 1) == 0;
+}
+
+/* ---- the IRQ pin as an interrupt (touch_irq, above) ---- */
+
+static uint32_t touch_irq = 2;          /* boot-arg; 2: not given (the Note9: on) */
+static volatile bool irq_on;
+static volatile uint64_t irq_count, irq_second_start, irq_second_count;
+static uint32_t irq_con_before;
+static int irq_event;
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+/* the waits (kern/sched_prim.h's, declared here as hakios.mali.c declares them) */
+extern wait_result_t assert_wait_timeout(event_t event, wait_interrupt_t interruptible, uint32_t interval, uint32_t scale_factor);
+extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
+extern wait_result_t thread_block(thread_continue_t continuation);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+#define thread_wakeup(x) thread_wakeup_prim((x), FALSE, THREAD_AWAKENED)
+
+/* (the interrupt's context) the pending bit cleared, the thread woken; a storm masks it and the ticks take over */
+static void
+touch_interrupt(__unused void *context, __unused uint32_t intid)
+{
+	uint64_t now = mach_absolute_time(), second;
+
+	wr(alive, EINT_PEND_GPA1, 1u << IRQ_PIN);
+	irq_count++;
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	if (now - irq_second_start >= second) {
+		irq_second_start = now;
+		irq_second_count = 0;
+	}
+	if (++irq_second_count > IRQ_STORM && irq_on) {
+		irq_on = false;
+		wr(alive, EINT_MASK_GPA1, rd(alive, EINT_MASK_GPA1) | (1u << IRQ_PIN));
+		gic_v3_spi_mask(TOUCH_INTID);
+	}
+	thread_wakeup((event_t)&irq_event);
+}
+
+static void
+irq_start(void)
+{
+	char platform[24] = "";
+	kern_return_t attached;
+
+	(void)PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform));
+	if (!PE_parse_boot_argn("touch_irq", &touch_irq, sizeof(touch_irq))) {
+		touch_irq = strcmp(platform, "crownlte") == 0;
+	}
+	if (touch_irq == 0) {
+		say("s6sy761: the IRQ pin polled (touch_irq=0)\n");
+		return;
+	}
+	irq_con_before = rd(alive, GPA1);
+	wr(alive, EINT_MASK_GPA1, rd(alive, EINT_MASK_GPA1) | (1u << IRQ_PIN));
+	wr(alive, GPA1, (irq_con_before & ~(0xfu << (4 * IRQ_PIN))) | (0xfu << (4 * IRQ_PIN)));       /* the pin's function: EINT */
+	wr(alive, EINT_CON_GPA1, (rd(alive, EINT_CON_GPA1) & ~(0xfu << (4 * IRQ_PIN))) | (2u << (4 * IRQ_PIN)));
+	wr(alive, EINT_PEND_GPA1, 1u << IRQ_PIN);
+	irq_on = true;
+	attached = gic_v3_spi_attach(TOUCH_INTID, false, touch_interrupt, NULL);
+	if (attached != KERN_SUCCESS) {
+		irq_on = false;
+		wr(alive, GPA1, irq_con_before);
+		say("s6sy761: the IRQ pin's interrupt (INTID %u) NOT attached (%d): polled as before\n", TOUCH_INTID, attached);
+		return;
+	}
+	wr(alive, EINT_MASK_GPA1, rd(alive, EINT_MASK_GPA1) & ~(1u << IRQ_PIN));
+	say("s6sy761: the IRQ pin's falling edge wakes the thread (INTID %u; CON %x -> %x, EINT_CON %x, the pin %s); ticks of "
+	    "%u ms with a finger down, %u ms without\n", TOUCH_INTID, irq_con_before & 0xf, rd(alive, GPA1) & 0xf,
+	    rd(alive, EINT_CON_GPA1) & 0xf, irq_low() ? "low" : "high", POLL_MS, IRQ_IDLE_MS);
+}
+
+/* the tick's wait: the interrupt, or `ms` at most (at once if the pin is low already) */
+static void
+irq_wait(uint32_t ms)
+{
+	static bool storm_said;
+
+	if (!irq_on) {
+		if (touch_irq != 0 && irq_count != 0 && !storm_said) {
+			storm_said = true;
+			say("s6sy761: the IRQ pin's interrupt came over %u times in a second (%llu in all): masked, polled from now\n",
+			    IRQ_STORM, irq_count);
+		}
+		delay_for_interval(ms, NSEC_PER_MSEC);
+		return;
+	}
+	assert_wait_timeout((event_t)&irq_event, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	if (irq_low()) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return;
+	}
+	(void)thread_block(THREAD_CONTINUE_NULL);
 }
 
 /* ---- the chip's supplies, switched off and on ---- */
@@ -590,6 +701,7 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 
 	say("s6sy761: step 6: watching the IRQ pin every %u ms; the coordinates are 0-%u x 0-%u\n", POLL_MS, res_x - 1,
 	    res_y - 1);
+	irq_start();
 	/* up to four rounds of reads per tick while the pin is low; a failed one ends the tick's rounds */
 	tick_done = mach_absolute_time();
 	if ((watch_call = thread_call_allocate(watch, NULL)) != NULL) {
@@ -618,9 +730,19 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 			}
 			(void)recover(recoveries);
 		}
-		if (tick % MINUTE_TICKS == 0) {
-			say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x)\n", stats.downs,
-			    stats.events, bus.transfers, bus.errors, bus.last_error);
+		{
+			static uint64_t minute_start;
+			uint64_t now = mach_absolute_time(), minute;
+
+			nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+			if (minute_start == 0) {
+				minute_start = now;
+			} else if (now - minute_start >= minute) {          /* (by the clock: with the interrupt, ticks are not 4 ms) */
+				minute_start = now;
+				say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x); %u ticks, %llu "
+				    "interrupts%s\n", stats.downs, stats.events, bus.transfers, bus.errors, bus.last_error, tick, irq_count,
+				    irq_on ? "" : touch_irq != 0 ? " (masked: polled)" : " (polled)");
+			}
 		}
 		/* give up when more than half of at least 1000 transfers have failed */
 		if (bus.errors >= 1000 && bus.errors * 2 > bus.transfers) {
@@ -661,8 +783,8 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 		 * (the screen dark, no finger down: DARK_POLL_MS -- touches are not passed on then (touch_blank), and 250 looks a
 		 * second kept a core from its sleep for nothing; a finger down when it went dark is followed at POLL_MS to its up)
 		 */
-		delay_for_interval(bad_ticks >= 2 ? 100 : hakios_dark_saving() && fingers_now() == 0 ? DARK_POLL_MS : POLL_MS,
-		    NSEC_PER_MSEC);
+		irq_wait(bad_ticks >= 2 ? 100 : hakios_dark_saving() && fingers_now() == 0 ? (irq_on ? 100 : DARK_POLL_MS) :
+		    fingers_now() != 0 || !irq_on ? POLL_MS : IRQ_IDLE_MS);
 	}
 	tick_done = 0;                  /* (the watch: nothing to watch) */
 out:

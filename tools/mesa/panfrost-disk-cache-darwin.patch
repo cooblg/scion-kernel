@@ -1,0 +1,133 @@
+panfrost: the disk shader cache on Mach-O (Darwin build; boot-arg gl_cache=0 turns it off)
+
+From Jesvi-iOS (github.com/jesvi-eulah/Jesvi-iOS, tools/mesa/panfrost-disk-cache-darwin.patch, its tools
+under the MIT licence; Mesa's own licence applies to the patched file), names changed to hakios_, the
+switch named gl_cache and the boot line read whole. The cache keys its directory by the library's ELF
+build-id, which a Mach-O image does not have (build_id_find_nhdr_for_addr finds nothing and the upstream
+code reads through NULL); LC_UUID, which ld64 derives from the contents, stands in for it. Needs
+tools/mk-mesa.sh's -Dshader-cache=enabled -Dshader-cache-default=false (and zlib, for the entries).
+
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c	2026-12-06 00:44:23
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c	2026-12-06 00:44:25
+@@ -34,6 +34,70 @@
+ 
+ #include "pan_context.h"
+ 
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++#include <mach-o/loader.h>
++
++/*
++ * Where this process keeps compiled shaders, and whether it does (on; boot-arg gl_cache=0 turns it off). From
++ * Jesvi-iOS's hakios_shader_cache_dir (MIT). Without it every process compiles every shader's NIR into Mali
++ * code again each time it starts: the window server (CoreAnimation's OpenGL ES through OSMesa) after every
++ * boot -- upstream hakios measured 66-103 CoreAnimation stages a boot, the pauses of its first minute. Mesa is
++ * built with -Dshader-cache-default=false, so nothing is written unless this says so:
++ *
++ *   /private/var/db/hakios-gl-cache/<uid>       a process that can make it (root)
++ *   $HOME/Library/Caches/hakios-gl-cache        any other (backboardd is mobile: /var/mobile/Library/Caches)
++ *
++ * A process that can write neither compiles as before. 64 MB a directory; Mesa evicts the oldest past that.
++ * MESA_SHADER_CACHE_DIR given in the environment wins. The boot line is read whole (its size asked first:
++ * kern.bootargs answers ENOMEM to a short buffer, and the S9's line is over 1 KB).
++ */
++static bool
++hakios_shader_cache_dir(void)
++{
++   char *args = NULL, dir[1024];
++   size_t size = 0;
++   const char *at, *home;
++   struct stat st;
++   bool off = false;
++
++   if (getenv("MESA_SHADER_CACHE_DIR") != NULL)
++      return true;
++   if (sysctlbyname("kern.bootargs", NULL, &size, NULL, 0) == 0 && size > 0 &&
++       (args = calloc(1, size + 1)) != NULL && sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++      for (at = args; (at = strstr(at, "gl_cache=0")) != NULL; at += 10) {
++         if ((at == args || at[-1] == ' ') && (at[10] == '\0' || at[10] == ' '))
++            off = true;
++      }
++   }
++   free(args);
++   if (off)
++      return false;
++   (void)mkdir("/private/var/db/hakios-gl-cache", 01777);
++   snprintf(dir, sizeof(dir), "/private/var/db/hakios-gl-cache/%u", (unsigned)getuid());
++   if ((mkdir(dir, 0700) == 0 || errno == EEXIST) && stat(dir, &st) == 0 &&
++       st.st_uid == getuid() && access(dir, W_OK) == 0)
++      goto chosen;
++   home = getenv("HOME");
++   if (home != NULL && *home != '\0') {
++      snprintf(dir, sizeof(dir), "%s/Library/Caches/hakios-gl-cache", home);
++      if ((mkdir(dir, 0700) == 0 || errno == EEXIST) && access(dir, W_OK) == 0)
++         goto chosen;
++   }
++   return false;
++chosen:
++   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
++   setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
++   setenv("MESA_SHADER_CACHE_MAX_SIZE", "64M", 0);
++   return true;
++}
++#endif
++
+ #ifdef ENABLE_SHADER_CACHE
+ static bool debug = false;
+ #endif
+@@ -163,6 +227,40 @@
+ #ifdef ENABLE_SHADER_CACHE
+    const char *renderer = screen->base.get_name(&screen->base);
+ 
++   char timestamp[41];
++#ifdef __APPLE__
++   /* (Jesvi-iOS's) a Mach-O library has no ELF build-id note, and
++    * build_id_find_nhdr_for_addr() finds nothing (dl_iterate_phdr is ELF-only), so the
++    * upstream code would read through NULL. The linker's LC_UUID is the same thing for
++    * Mach-O: ld64 derives it from the image's contents, so a rebuilt compiler gets a new
++    * identity and never reads binaries the old one wrote. No UUID: no cache. */
++   if (!hakios_shader_cache_dir())
++      return;
++   {
++      Dl_info dl;
++      const struct mach_header_64 *mh;
++      const struct load_command *lc;
++      const uint8_t *uuid = NULL;
++
++      if (dladdr((const void *)panfrost_disk_cache_init, &dl) == 0 || dl.dli_fbase == NULL)
++         return;
++      mh = (const struct mach_header_64 *)dl.dli_fbase;
++      if (mh->magic != MH_MAGIC_64)
++         return;
++      lc = (const struct load_command *)(mh + 1);
++      for (uint32_t i = 0; i < mh->ncmds; i++) {
++         if (lc->cmd == LC_UUID) {
++            uuid = ((const struct uuid_command *)lc)->uuid;
++            break;
++         }
++         lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
++      }
++      if (uuid == NULL)
++         return;
++      for (unsigned i = 0; i < 16; i++)
++         snprintf(timestamp + 2 * i, 3, "%02x", uuid[i]);
++   }
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(panfrost_disk_cache_init);
+    assert(note && build_id_length(note) == 20); /* sha1 */
+@@ -170,8 +268,8 @@
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
+ 
+-   char timestamp[41];
+    _mesa_sha1_format(timestamp, id_sha1);
++#endif
+ 
+    /* Consider any flags affecting the compile when caching */
+    uint64_t driver_flags = screen->dev.debug;

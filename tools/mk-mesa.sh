@@ -110,13 +110,25 @@ cpp_link_args = ['-lz']
 INI
 DRIVERS=${DRIVERS:-softpipe,freedreno,panfrost}
 BUILD=build-${DRIVERS//,/-}
-[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross.ini --wrap-mode=nofallback \
-	--prefix=/redwood --libdir=lib --buildtype=release -Db_ndebug=true \
-	-Dplatforms= -Dgallium-drivers="$DRIVERS" -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
-	-Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
-	-Dzlib=disabled -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled -Dvalgrind=disabled \
-	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
-	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log
+# The shader cache (round 38, after Jesvi-iOS's mk-mesa.sh): Panfrost's disk cache on, off by default in Mesa and turned on
+# by tools/mesa/panfrost-disk-cache-darwin.patch for the Darwin build; the disk cache compresses its entries, so zlib (the
+# SDK's -lz, already in cross.ini's link arguments) is on too. A build directory set up with other options is set up again
+# (an existing build.ninja kept the options it was made with).
+OPTIONS="--prefix=/redwood --libdir=lib --buildtype=release -Db_ndebug=true
+	-Dplatforms= -Dgallium-drivers=$DRIVERS -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled
+	-Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true
+	-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled -Dshader-cache-default=false -Dvalgrind=disabled
+	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled
+	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false"
+if [ -f $BUILD/build.ninja ] && [ "$(cat $BUILD/.hakios-options 2>/dev/null)" != "$OPTIONS" ]; then
+	echo "mk-mesa.sh: $BUILD was set up with other options: set up again"
+	rm -rf $BUILD
+fi
+if [ ! -f $BUILD/build.ninja ]; then
+	# shellcheck disable=SC2086
+	meson setup $BUILD mesa-$VERSION --cross-file cross.ini --wrap-mode=nofallback $OPTIONS > meson-setup.log
+	echo "$OPTIONS" > $BUILD/.hakios-options
+fi
 ninja -C $BUILD > ninja.log
 # air_run draws with a translated Metal shader and reads the pixels back; it is
 # the only way to find out whether the Adreno takes work that did not come from

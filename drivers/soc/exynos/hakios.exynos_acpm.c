@@ -1060,6 +1060,12 @@ pd_off_unused(void)
  * SoC's interconnect (DVFS 1: 400000, 267000, 178000 kHz, from 534000 at 806 mV to 581 mV). Up at once when lit or the
  * savings end: INT to its top first, then MIF (the reverse order). Any request refused: both to their lit rates and stage 2
  * stops for the boot.
+ *
+ * Round 38, the deep steps: after INT, MIF on below Samsung's suspend rate through the APM's own lower levels (845000,
+ * 676000, 546000, 421000 kHz, all in FVP's table since stage 1), as Jesvi-iOS's screen-off profile takes the Exynos 990's
+ * memory to 421 MHz (redwood_exynos_acpm.c, "ACPM takes every step"). Rounds 29-32 measured ~17 mA for 1794 -> 1014. A deep
+ * step refused only ends the deep steps for the boot: MIF is asked again for the last rate it took and stays there (a
+ * refusal of that too: the lit rates, stage 2 stops). mif_deep=0: no deep steps (1014000 is the floor, as before).
  */
 #define INT_LIT_KHZ             534000
 #define MIF_VIDEO_KHZ           1352000         /* video mode's MIF (1080p60's decode, the panel and the compositor: a fraction of it) */
@@ -1068,21 +1074,26 @@ mif_dark_loop(void)
 {
 	static const struct { uint32_t domain, khz; } down[] = {
 		{ 0, 1539000 }, { 0, 1352000 }, { 0, 1014000 }, { 1, 400000 }, { 1, 267000 }, { 1, 178000 },
+		{ 0, 845000 }, { 0, 676000 }, { 0, 546000 }, { 0, 421000 },     /* (the deep steps, round 38) */
 	};
-	uint32_t mif_at = MIF_LIT_KHZ, int_at = INT_LIT_KHZ, step = 0, downs = 0, ups = 0;
+	const uint32_t first_deep = 6;
+	uint32_t mif_at = MIF_LIT_KHZ, int_at = INT_LIT_KHZ, step = 0, downs = 0, ups = 0, mif_deep = 1, steps;
 	uint64_t last_step = 0, second;
 	uint64_t dark_since = 0;
 	bool dark_said = false;
 	int e;
 
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	PE_parse_boot_argn("mif_deep", &mif_deep, sizeof(mif_deep));
+	steps = mif_deep != 0 ? (uint32_t)(sizeof(down) / sizeof(down[0])) : first_deep;
 	pd_survey("at the start");
 	pd_off_unused();
 	pd_survey("after pd_off");
 	e = hakios_acpm_dvfs_set(1, INT_LIT_KHZ);
 	bus_say("bus: MIF dark 2: INT asked for its top, %u kHz, as the lit rate: %d\n", INT_LIT_KHZ, e);
 	bus_say("bus: MIF dark 2: with the screen dark (and dark_ab's savings on), MIF a level a second to 1014000 kHz, then INT "
-	    "to 178000 kHz; back to %u and %u kHz at once when lit\n", MIF_LIT_KHZ, INT_LIT_KHZ);
+	    "to 178000 kHz%s; back to %u and %u kHz at once when lit\n", mif_deep != 0 ? ", then MIF on to 421000 kHz (mif_deep)" :
+	    "", MIF_LIT_KHZ, INT_LIT_KHZ);
 	for (;;) {
 		uint64_t now = mach_absolute_time();
 		bool dark = hakios_dark_saving();
@@ -1130,7 +1141,7 @@ mif_dark_loop(void)
 				bus_say("bus: MIF dark 2: lit rates taken; PLL_MIF %u MHz (%u steps down, %u up so far)\n", bus_mif_pll_mhz(),
 				    downs, ups);
 			}
-		} else if (dark && step < sizeof(down) / sizeof(down[0]) && now - last_step >= second) {
+		} else if (dark && step < steps && now - last_step >= second) {
 			uint32_t d = down[step].domain, khz = down[step].khz, from = d == 0 ? mif_at : int_at;
 
 			if (downs < 60) {
@@ -1138,6 +1149,17 @@ mif_dark_loop(void)
 				    bus_mif_pll_mhz());
 			}
 			e = hakios_acpm_dvfs_set(d, khz);
+			if (e != 0 && step >= first_deep) {
+				int again = hakios_acpm_dvfs_set(0, mif_at);
+
+				bus_say("bus: MIF dark 2: the deep step MIF %u kHz REFUSED (%d): no deep steps for the boot; MIF asked "
+				    "for %u kHz again: %d (PLL_MIF %u MHz)\n", khz, e, mif_at, again, bus_mif_pll_mhz());
+				steps = step;
+				if (again == 0) {
+					delay(MIF_DARK_POLL_MS * 1000);
+					continue;
+				}
+			}
 			if (e != 0) {
 				bus_say("bus: MIF dark 2: %s %u kHz REFUSED (%d): back to the lit rates, stage 2 stops\n",
 				    d == 0 ? "MIF" : "INT", khz, e);

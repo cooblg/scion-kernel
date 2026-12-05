@@ -393,6 +393,29 @@ lx_os_dark(void)
 	return hakios_dark_saving() ? 1 : hakios_dark_ab_off() ? 2 : 0;
 }
 
+/*
+ * The radio's deeper sleep in the dark (from Jesvi-iOS's wifi_scroff, redwood_bcm4375.c, what Samsung's DHD does in
+ * suspend): 1 when brcmfmac may be put in PM_MAX and listen to every 3rd DTIM beacon -- the screen dark with the savings
+ * on, the phone on its battery (a charger, or not known yet: 0), and no sound for 10 s (music or a call over Wi-Fi keeps
+ * PM_FAST's throughput). lx_cfg.c asks every 5 s while a network is joined. Boot-arg wifi_dark=0: never.
+ */
+extern int hakios_battery_charger(void);
+extern bool hakios_abox_sounded_within(unsigned seconds);
+unsigned lx_os_dark_radio(void);
+
+unsigned
+lx_os_dark_radio(void)
+{
+	static uint32_t allowed = 2;
+
+	if (allowed == 2) {
+		allowed = 1;
+		PE_parse_boot_argn("wifi_dark", &allowed, sizeof(allowed));
+	}
+	return (allowed != 0 && hakios_dark_saving() && hakios_battery_charger() == 0 && !hakios_abox_sounded_within(10)) ? 1 :
+	       0;
+}
+
 int
 lx_os_firmware(const char *name, const void **data, unsigned long *size)
 {

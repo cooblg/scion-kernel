@@ -91,6 +91,7 @@ static struct {
 	volatile int handshake;			/* what the last message that counted called for (LX_WPA_*) */
 	const char *why;
 	volatile int keys;			/* 0 not given, 1 given, -1 refused */
+	int radio_deep;				/* radio_dark(): 1 PM_MAX + every 3rd DTIM, 0 PM_FAST, -1 to be set */
 
 	/* handshake messages from the radio, for the work below */
 	struct lx_eapol *eapol;			/* EAPOL_MOST */
@@ -626,6 +627,33 @@ power_save(void)
 
 	lx_tell("lx: power save (PM_FAST, back to sleep 200 ms after the last frame): %s (%d)\n", error == 0 ? "on" :
 	    "NOT on", error);
+	c.radio_deep = -1;		/* (a new association: the dark check below says its choice at the next look) */
+}
+
+/*
+ * The radio's deeper sleep in the dark (round 38, from Jesvi-iOS's wifi_scroff): while the screen is dark, the phone on
+ * its battery and nothing sounding (hakios.lx.c's lx_os_dark_radio), PM_MAX and every 3rd DTIM beacon; PM_FAST and the
+ * firmware's beacons again otherwise. Looked at with the link's quality (every 5 s while joined), so the wake takes up to
+ * 5 s to give PM_FAST back; frames pass either way. A refusal is said and not asked again until the choice changes.
+ */
+unsigned lx_os_dark_radio(void);
+
+static void
+radio_dark(void)
+{
+	static unsigned said;
+	int deep = lx_os_dark_radio() != 0, error;
+
+	if (deep == c.radio_deep) {
+		return;
+	}
+	error = lx_brcmf_radio_sleep(c.ndev, deep);
+	if (said < 64) {
+		said++;
+		lx_tell("lx: radio: %s: %s (%d)\n", deep ? "PM_MAX, every 3rd DTIM beacon (dark, on the battery, silent)" :
+		    "PM_FAST, the firmware's beacons", error == 0 ? "taken" : "REFUSED", error);
+	}
+	c.radio_deep = deep;
 }
 
 static int
@@ -845,6 +873,7 @@ boundary_link_quality(struct hakios_sta_quality *quality)
 	if (!c.joined || c.ndev == NULL || c.ops->get_station == NULL) {
 		return (ENOTCONN);
 	}
+	radio_dark();
 	bzero(&station, sizeof(station));
 	error = c.ops->get_station(c.wiphy, c.ndev, c.target.bssid, &station);
 	if (error != 0 || !(station.filled & BIT_ULL(NL80211_STA_INFO_SIGNAL)) || station.signal >= 0) {
