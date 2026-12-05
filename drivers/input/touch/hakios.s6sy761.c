@@ -363,7 +363,7 @@ irq_low(void)
 static uint32_t touch_irq = 2;          /* boot-arg; 2: not given (the Note9: on) */
 static volatile bool irq_on;
 static volatile uint64_t irq_count, irq_second_start, irq_second_count;
-static uint32_t irq_con_before;
+static uint32_t irq_con_before, irq_missed;
 static int irq_event;
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
@@ -435,7 +435,7 @@ irq_wait(uint32_t ms)
 	static bool storm_said;
 
 	if (!irq_on) {
-		if (touch_irq != 0 && irq_count != 0 && !storm_said) {
+		if (touch_irq != 0 && irq_count != 0 && irq_missed < 3 && !storm_said) {
 			storm_said = true;
 			say("s6sy761: the IRQ pin's interrupt came over %u times in a second (%llu in all): masked, polled from now\n",
 			    IRQ_STORM, irq_count);
@@ -448,7 +448,21 @@ irq_wait(uint32_t ms)
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return;
 	}
-	(void)thread_block(THREAD_CONTINUE_NULL);
+	if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && irq_low()) {
+		/*
+		 * The pin went low and no interrupt said so (round 38: the GIC's SPIs disabled at the first screen-off, fixed
+		 * in the fork): three in a row and the interrupt is given up for the boot, the pin polled at POLL_MS again.
+		 */
+		if (++irq_missed >= 3) {
+			irq_on = false;
+			wr(alive, EINT_MASK_GPA1, rd(alive, EINT_MASK_GPA1) | (1u << IRQ_PIN));
+			gic_v3_spi_mask(TOUCH_INTID);
+			say("s6sy761: the IRQ pin went low %u times with no interrupt (%llu so far): given up, polled every %u ms\n",
+			    irq_missed, irq_count, POLL_MS);
+		}
+	} else {
+		irq_missed = 0;
+	}
 }
 
 /* ---- the chip's supplies, switched off and on ---- */
